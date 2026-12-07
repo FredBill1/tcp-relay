@@ -109,6 +109,11 @@ jobs:
               assert libraries == {"arm64-v8a"}, libraries
               assert "lib/arm64-v8a/libtcp_relay_lib.so" in apk.namelist()
           PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tcp-relay-android-arm64
+          path: src-tauri/gen/android/app/build/outputs/apk/arm64/debug/*.apk
+          if-no-files-found: error
       - name: Build emulator APK
         run: npm run tauri -- android build --target x86_64 --apk --debug --split-per-abi
       - name: Enable emulator acceleration
@@ -123,9 +128,4 @@ jobs:
           arch: x86_64
           target: default
           disable-animations: true
-          script: cd src-tauri/gen/android && ./gradlew :app:connectedX86_64DebugAndroidTest -x :app:rustBuildX86_64Debug
-      - uses: actions/upload-artifact@v7
-        with:
-          name: tcp-relay-android-arm64
-          path: src-tauri/gen/android/app/build/outputs/apk/arm64/debug/*.apk
-          if-no-files-found: error
+          script: python3 .github/scripts/android-smoke.py src-tauri/gen/android/app/build/outputs/apk/x86_64/debug/app-x86_64-debug.apk
