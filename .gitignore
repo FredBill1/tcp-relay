@@ -3,3 +3,10 @@
 local.properties
 .idea/
 *.iml
+node_modules/
+dist/
+target/
+src-tauri/gen/schemas/
+**/.kotlin/
+*.jks
+*.keystore

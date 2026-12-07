@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>TCP 转发</title>
+  </head>
+  <body>
+    <main>
+      <header><h1>TCP 转发</h1></header>
+      <form id="relay">
+        <section class="status" aria-label="监听状态">
+          <div class="status-copy" aria-live="polite">
+            <p id="phase" class="phase">正在加载</p>
+            <p id="counts" class="counts" hidden></p>
+          </div>
+          <button id="action" type="submit" disabled>开始监听</button>
+        </section>
+        <p id="error" class="error" role="alert" hidden></p>
+
+        <fieldset id="settings" disabled>
+          <div class="endpoint">
+            <label>监听 IP
+              <input id="listen-ip" type="text" value="127.0.0.1" spellcheck="false"
+                autocomplete="off" autocapitalize="off" required />
+            </label>
+            <label>监听端口
+              <input id="listen-port" type="number" value="18443" min="1" max="65535" required />
+            </label>
+            <label>目标端口
+              <input id="target-port" type="number" value="443" min="1" max="65535" required />
+            </label>
+          </div>
+          <label for="addresses">目标地址池</label>
+          <textarea id="addresses" rows="5" spellcheck="false" autocapitalize="off"
+            placeholder="IPv4、IPv6 或 CIDR，每行一条" required></textarea>
+          <label class="toggle">
+            <input id="per-address" type="checkbox" role="switch" aria-describedby="weighting-help" />
+            <span>按地址等概率</span>
+          </label>
+          <p id="weighting-help" class="hint">关闭时，先等概率抽取一行，再从该行抽取地址。</p>
+
+          <div class="timing">
+            <label>重试次数
+              <input id="retries" type="number" value="2" min="0" max="2147483647" required />
+            </label>
+            <label>单次建连超时（秒）
+              <input id="timeout" type="number" value="3" min="1" max="2147483" required />
+            </label>
+          </div>
+          <label class="toggle">
+            <input id="race" type="checkbox" role="switch" aria-describedby="race-help" />
+            <span>并行竞速</span>
+          </label>
+          <p id="race-help" class="hint">同时最多拨两个地址，选用先连通的一条，所有拨号共用重试额度。</p>
+        </fieldset>
+
+        <section id="startup" class="startup" aria-label="登录自启" hidden>
+          <label class="toggle">
+            <input id="autostart" type="checkbox" role="switch" aria-describedby="startup-help" />
+            <span>登录时自动启动</span>
+          </label>
+          <p id="startup-help" class="hint">登录后收起到托盘，恢复上次主动开启的监听。</p>
+        </section>
+      </form>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">TCP 转发</string>
+    <string name="main_activity_title">TCP 转发</string>
+    <string name="relay_channel">监听状态</string>
+    <string name="relay_starting">正在启动</string>
+    <string name="relay_listening">监听 %1$s</string>
+    <string name="relay_stop">停止监听</string>
+</resources>

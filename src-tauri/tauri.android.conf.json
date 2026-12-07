@@ -1,0 +1,5 @@
+{
+  "app": {
+    "windows": [{ "label": "main", "title": "TCP 转发", "visible": true }]
+  }
+}
