@@ -2,6 +2,7 @@
 name = "tcp-relay"
 version = "2.0.0"
 edition = "2024"
+license.workspace = true
 
 [lib]
 name = "tcp_relay_lib"

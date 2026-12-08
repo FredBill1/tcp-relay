@@ -1,6 +1,7 @@
 {
   "name": "tcp-relay",
   "version": "2.0.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {

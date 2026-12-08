@@ -1,3 +1,6 @@
 [workspace]
 members = ["crates/relay-core", "src-tauri"]
 resolver = "2"
+
+[workspace.package]
+license = "MIT"

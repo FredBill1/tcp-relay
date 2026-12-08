@@ -1,5 +1,4 @@
 import contextlib
-import json
 import re
 import socket
 import subprocess
@@ -15,9 +14,9 @@ LAYOUT = "/data/local/tmp/tcp-relay-test.xml"
 PAYLOAD = bytes(range(256)) * 8 + b"\x00\xff"
 
 
-def adb(*args, check=True, data=None, timeout=30):
+def adb(*args, check=True, timeout=30):
     result = subprocess.run(
-        ["adb", *args], input=data, capture_output=True, text=True, timeout=timeout
+        ["adb", *args], capture_output=True, text=True, timeout=timeout
     )
     if check and result.returncode:
         raise RuntimeError(f"adb {args}: {result.stderr} {result.stdout}")
@@ -37,7 +36,7 @@ def wait_for(check, reason, seconds=20):
     raise AssertionError(reason)
 
 
-def control(text):
+def control(labels, editable):
     if "dumped" not in shell("uiautomator", "dump", LAYOUT, check=False):
         return None
     try:
@@ -45,16 +44,34 @@ def control(text):
     except ET.ParseError:
         return None
     for node in root.iter("node"):
-        if text in (node.get("text"), node.get("content-desc")):
+        if editable and node.get("class") != "android.widget.EditText":
+            continue
+        resource_id = node.get("resource-id", "").rsplit("/", 1)[-1]
+        if any(label in (node.get("text"), node.get("content-desc"), resource_id) for label in labels):
             bounds = [int(value) for value in re.findall(r"\d+", node.get("bounds", ""))]
             if len(bounds) == 4 and bounds[0] < bounds[2] and bounds[1] < bounds[3]:
                 return (bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2
     return None
 
 
-def tap(text):
-    x, y = wait_for(lambda: control(text), f"Missing control {text!r}", 40)
+def tap(*labels, editable=False):
+    x, y = wait_for(lambda: control(labels, editable), f"Missing control {labels!r}", 40)
     shell("input", "tap", str(x), str(y))
+
+
+def enter_settings(target_port):
+    tap("target-port", "目标端口", "443", editable=True)
+    shell("input", "keyevent", "KEYCODE_MOVE_END", "KEYCODE_DEL", "KEYCODE_DEL", "KEYCODE_DEL")
+    shell("input", "text", str(target_port))
+    tap("addresses", "目标地址池", "IPv4、IPv6 或 CIDR，每行一条", editable=True)
+    shell("input", "text", "127.0.0.1")
+    if "mInputShown=true" in shell("dumpsys", "input_method"):
+        shell("input", "keyevent", "KEYCODE_BACK")
+
+
+def close_background_ui():
+    shell("am", "kill", "--user", "current", PACKAGE)
+    return not shell("pidof", PACKAGE, check=False)
 
 
 def foreground():
@@ -102,16 +119,8 @@ def verify(apk):
         port = int(adb("forward", "tcp:0", f"tcp:{LISTEN_PORT}"))
         threading.Thread(target=echo_connections, args=(upstream,), daemon=True).start()
         try:
-            settings = json.dumps({
-                "listenIp": "127.0.0.1",
-                "listenPort": LISTEN_PORT,
-                "targetPort": upstream.getsockname()[1],
-                "addresses": "127.0.0.1",
-            })
-            shell("run-as", PACKAGE, "mkdir", "-p", "files")
-            adb("shell", "-T", f"run-as {PACKAGE} sh -c 'cat > files/relay-settings.json'",
-                data=settings)
             shell("am", "start", "-W", "-n", ACTIVITY, timeout=60)
+            enter_settings(upstream.getsockname()[1])
             tap("开始监听")
             wait_for(foreground, "Android foreground service did not start")
             wait_for(lambda: round_trip(port), "Initial Android byte forwarding failed")
@@ -120,8 +129,7 @@ def verify(apk):
             assert service_pid.isdigit() and ui_pid.isdigit() and service_pid != ui_pid
 
             shell("input", "keyevent", "KEYCODE_HOME")
-            shell("run-as", PACKAGE, "kill", "-TERM", ui_pid)
-            wait_for(lambda: not shell("pidof", PACKAGE, check=False), "UI process stayed alive")
+            wait_for(close_background_ui, "UI process stayed alive")
             assert shell("pidof", PACKAGE + ":relay") == service_pid
             assert foreground() and round_trip(port)
             print("Foreground service and byte forwarding survived closing the UI process", flush=True)

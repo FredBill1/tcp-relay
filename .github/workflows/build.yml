@@ -1,23 +1,64 @@
-name: Build TCP Relay
+name: Build TCP Relay release
+
+run-name: ${{ inputs.release_id != '' && format('Publish TCP Relay release {0}', inputs.release_id) || 'Preview TCP Relay packages' }}
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Source commit SHA (defaults to the current default-branch commit for previews)
+        type: string
+      release_id:
+        description: Published Release ID (leave empty for a preview)
+        type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: tcp-relay-release-${{ inputs.release_id || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      source_sha: ${{ steps.source.outputs.source_sha }}
+      release_id: ${{ steps.source.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Resolve release source
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Run this workflow on the default branch so releases share the build caches."
+            exit 1
+          fi
+          bash .github/scripts/release-target.sh
+
   linux:
+    needs: prepare
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-22.04-x86_64-unknown-linux-gnu
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -32,25 +73,40 @@ jobs:
           cargo test --locked -p relay-core
           cargo test --locked -p tcp-relay --lib
           npm run tauri -- build --target x86_64-unknown-linux-gnu --bundles deb,appimage
-          compgen -G 'target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb'
-          compgen -G 'target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage'
+          shopt -s nullglob
+          debs=(target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb)
+          images=(target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage)
+          if (( ${#debs[@]} != 1 || ${#images[@]} != 1 )); then
+            echo "::error::Expected one DEB and one AppImage."
+            exit 1
+          fi
+          mkdir -p packaged
+          cp -- "${debs[0]}" packaged/tcp-relay-linux-x64.deb
+          cp -- "${images[0]}" packaged/tcp-relay-linux-x64.AppImage
       - uses: actions/upload-artifact@v7
         with:
-          name: tcp-relay-linux-x64
-          path: |
-            target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
-            target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage
+          name: tcp-relay-build-linux
+          path: packaged/
+          compression-level: 0
           if-no-files-found: error
+          retention-days: 7
 
   windows:
+    needs: prepare
     runs-on: windows-2022
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-2022-x86_64-pc-windows-msvc
       - name: Build and test
         shell: pwsh
         run: |
@@ -63,20 +119,31 @@ jobs:
           cargo test --locked -p tcp-relay --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installers = @(Get-ChildItem target/x86_64-pc-windows-msvc/release/bundle/nsis -Filter *.exe -File)
+          if ($installers.Count -ne 1) { throw 'Expected one NSIS installer.' }
+          New-Item -ItemType Directory -Force packaged | Out-Null
+          Copy-Item -LiteralPath $installers[0].FullName -Destination packaged/tcp-relay-windows-x64-setup.exe
       - uses: actions/upload-artifact@v7
         with:
-          name: tcp-relay-windows-x64
-          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          name: tcp-relay-build-windows
+          path: packaged/
+          compression-level: 0
           if-no-files-found: error
+          retention-days: 7
 
   android:
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
+      GRADLE_OPTS: '-Dorg.gradle.caching=true'
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -89,43 +156,131 @@ jobs:
         with:
           cmdline-tools-version: '13114758'
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0 build-tools;37.0.0 ndk;28.2.13676358'
-      - name: Install Android build dependencies
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Set Android NDK and Rust targets
         run: |
           echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           rustup target add aarch64-linux-android x86_64-linux-android
-          npm ci
-      - name: Build and verify ARM64 APK
-        run: |
-          npm run tauri -- android build --target aarch64 --apk --debug --split-per-abi
-          apk=$(find src-tauri/gen/android/app/build/outputs/apk/arm64/debug -name '*.apk' -print -quit)
-          test -n "$apk"
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify "$apk"
-          python3 - "$apk" <<'PY'
-          import sys
-          from zipfile import ZipFile
-          with ZipFile(sys.argv[1]) as apk:
-              libraries = {name.split("/")[1] for name in apk.namelist()
-                           if name.startswith("lib/") and name.endswith(".so")}
-              assert libraries == {"arm64-v8a"}, libraries
-              assert "lib/arm64-v8a/libtcp_relay_lib.so" in apk.namelist()
-          PY
-      - uses: actions/upload-artifact@v7
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: tcp-relay-android-arm64
-          path: src-tauri/gen/android/app/build/outputs/apk/arm64/debug/*.apk
-          if-no-files-found: error
-      - name: Build emulator APK
-        run: npm run tauri -- android build --target x86_64 --apk --debug --split-per-abi
+          key: ubuntu-24.04-aarch64-and-x86_64-linux-android-ndk28.2.13676358
+      - name: Build release APKs
+        run: |
+          npm ci
+          npm run tauri -- android build --target aarch64 x86_64 --apk --split-per-abi
+          shopt -s nullglob
+          arm64=(src-tauri/gen/android/app/build/outputs/apk/arm64/release/*.apk)
+          emulator=(src-tauri/gen/android/app/build/outputs/apk/x86_64/release/*.apk)
+          if (( ${#arm64[@]} != 1 || ${#emulator[@]} != 1 )); then
+            echo "::error::Expected an ARM64 and an x86_64 release APK."
+            exit 1
+          fi
+          mkdir -p packaged
+          cp -- "${arm64[0]}" packaged/tcp-relay-android-arm64-unsigned.apk
+          bash .github/scripts/sign-android.sh "${emulator[0]}" \
+            "$RUNNER_TEMP/tcp-relay-x86_64-test.apk" x86_64 test
       - name: Enable emulator acceleration
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Test foreground service on Android 36
+      - name: Test release APK foreground service on Android 36
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 36
           arch: x86_64
           target: default
           disable-animations: true
-          script: python3 .github/scripts/android-smoke.py src-tauri/gen/android/app/build/outputs/apk/x86_64/debug/app-x86_64-debug.apk
+          script: python3 .github/scripts/android-smoke.py "$RUNNER_TEMP/tcp-relay-x86_64-test.apk"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tcp-relay-build-android
+          path: packaged/tcp-relay-android-arm64-unsigned.apk
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    needs: [prepare, linux, windows, android]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tcp-relay-build-*
+          merge-multiple: true
+          path: build-assets
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: '13114758'
+          packages: 'build-tools;37.0.0'
+      - name: Collect desktop installers
+        run: |
+          mkdir -p release-assets
+          for name in tcp-relay-linux-x64.deb tcp-relay-linux-x64.AppImage tcp-relay-windows-x64-setup.exe; do
+            test -s "build-assets/$name"
+            cp -- "build-assets/$name" release-assets/
+          done
+      - name: Sign release APK
+        if: needs.prepare.outputs.release_id != ''
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          bash .github/scripts/sign-android.sh build-assets/tcp-relay-android-arm64-unsigned.apk \
+            release-assets/tcp-relay-android-arm64.apk arm64-v8a release
+      - name: Sign preview APK with a test key
+        if: needs.prepare.outputs.release_id == ''
+        run: |
+          bash .github/scripts/sign-android.sh build-assets/tcp-relay-android-arm64-unsigned.apk \
+            release-assets/tcp-relay-android-arm64.apk arm64-v8a test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tcp-relay-release-assets
+          path: release-assets/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [prepare, assemble]
+    if: needs.prepare.outputs.release_id != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: tcp-relay-release-assets
+          path: release-assets
+      - name: Verify the Release and its tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: bash .github/scripts/release-target.sh
+      - name: Upload the four installation files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
+        run: |
+          files=(
+            release-assets/tcp-relay-android-arm64.apk
+            release-assets/tcp-relay-windows-x64-setup.exe
+            release-assets/tcp-relay-linux-x64.deb
+            release-assets/tcp-relay-linux-x64.AppImage
+          )
+          for file in "${files[@]}"; do test -s "$file"; done
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" "${files[@]}"

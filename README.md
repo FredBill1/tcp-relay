@@ -2,7 +2,7 @@
 
 基于 Tauri 2 的 TCP 字节转发器，支持 Android 10 及以上、Windows x64 和 Linux x64。新建本地 TCP 连接时，应用从地址池选择目标，双向转发原始字节。连接建立后使用同一目标至结束。
 
-从 [GitHub Actions](https://github.com/FredBill1/tcp-relay/actions/workflows/build.yml) 下载对应平台的构建产物。Android 提供 ARM64 调试签名 APK，Windows 提供 NSIS 安装包，Linux 提供 DEB 和 AppImage。
+Android 提供已签名的 ARM64 Release APK，Windows 提供 x64 NSIS 安装包，Linux 提供 x64 DEB 和 AppImage。安装包可从 [GitHub Releases](https://github.com/FredBill1/tcp-relay/releases) 下载。
 
 ## 配置与使用
 
@@ -55,7 +55,26 @@ APPIMAGE_EXTRACT_AND_RUN=1 npm run tauri -- build --target x86_64-unknown-linux-
 ```sh
 sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'build-tools;37.0.0' 'ndk;28.2.13676358'
 rustup target add aarch64-linux-android
-npm run tauri -- android build --target aarch64 --apk --debug --split-per-abi
+npm run tauri -- android build --target aarch64 --apk --split-per-abi
 ```
 
-APK 位于 `src-tauri/gen/android/app/build/outputs/apk/arm64/debug/`。
+本地构建的未签名 Release APK 位于 `src-tauri/gen/android/app/build/outputs/apk/arm64/release/`。安装前需要进行 APK 签名。
+
+## 发布
+
+从包含发布工作流的提交打标签并发布 GitHub Release。正式版和预发行版都会触发构建。工作流在默认分支运行以复用构建缓存，签出发布标签对应的提交。全部构建和验证成功后，四个安装包会上传到该 Release。仓库需要允许在发布后添加附件。
+
+首次正式发布前，在 [仓库的 Actions Secrets](https://github.com/FredBill1/tcp-relay/settings/secrets/actions) 配置以下签名信息。后续发布沿用同一签名密钥，Android 用户才能原位升级。
+
+| Secret | 值 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Android 签名 keystore 文件的 Base64 内容 |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore 密码 |
+| `ANDROID_KEY_ALIAS` | 签名密钥别名 |
+| `ANDROID_KEY_PASSWORD` | 签名密钥密码 |
+
+预演时在 Actions 手动从 `main` 运行 **Build TCP Relay release**，将 `release_id` 留空。APK 使用临时测试密钥签名，可与其他安装包一起在运行的 `tcp-relay-release-assets` 产物中下载。
+
+## 许可证
+
+[MIT](LICENSE)
