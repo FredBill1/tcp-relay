@@ -63,7 +63,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
+            libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build and verify Linux CLI
+        run: |
+          cargo build --locked --release -p tcp-relay-cli --target x86_64-unknown-linux-musl
+          cli_dir=target/x86_64-unknown-linux-musl/release
+          if readelf -l "$cli_dir/tcp-relay-cli" | grep -qw INTERP; then
+            echo "::error::The Linux CLI must be statically linked."
+            exit 1
+          fi
+          python3 .github/scripts/cli-smoke.py "$cli_dir/tcp-relay-cli"
+          mkdir -p packaged
+          tar -czf packaged/tcp-relay-cli-linux-x64.tar.gz \
+            -C "$cli_dir" tcp-relay-cli -C "$GITHUB_WORKSPACE" LICENSE
       - name: Build and test
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -107,6 +120,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-2022-x86_64-pc-windows-msvc
+      - name: Build and verify Windows CLI
+        shell: pwsh
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+        run: |
+          cargo build --locked --release -p tcp-relay-cli --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = 'target/x86_64-pc-windows-msvc/release/tcp-relay-cli.exe'
+          python .github/scripts/cli-smoke.py $binary
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force packaged | Out-Null
+          Compress-Archive -LiteralPath $binary, 'LICENSE' -DestinationPath packaged/tcp-relay-cli-windows-x64.zip
       - name: Build and test
         shell: pwsh
         run: |
@@ -220,10 +245,17 @@ jobs:
         with:
           cmdline-tools-version: '13114758'
           packages: 'build-tools;37.0.0'
-      - name: Collect desktop installers
+      - name: Collect desktop packages
         run: |
           mkdir -p release-assets
-          for name in tcp-relay-linux-x64.deb tcp-relay-linux-x64.AppImage tcp-relay-windows-x64-setup.exe; do
+          files=(
+            tcp-relay-linux-x64.deb
+            tcp-relay-linux-x64.AppImage
+            tcp-relay-windows-x64-setup.exe
+            tcp-relay-cli-linux-x64.tar.gz
+            tcp-relay-cli-windows-x64.zip
+          )
+          for name in "${files[@]}"; do
             test -s "build-assets/$name"
             cp -- "build-assets/$name" release-assets/
           done
@@ -271,7 +303,7 @@ jobs:
           RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
           SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
         run: bash .github/scripts/release-target.sh
-      - name: Upload the four installation files
+      - name: Upload the release packages
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.release_tag }}
@@ -281,6 +313,8 @@ jobs:
             release-assets/tcp-relay-windows-x64-setup.exe
             release-assets/tcp-relay-linux-x64.deb
             release-assets/tcp-relay-linux-x64.AppImage
+            release-assets/tcp-relay-cli-linux-x64.tar.gz
+            release-assets/tcp-relay-cli-windows-x64.zip
           )
           for file in "${files[@]}"; do test -s "$file"; done
           gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$RELEASE_TAG" "${files[@]}"

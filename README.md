@@ -2,7 +2,7 @@
 
 基于 Tauri 2 的 TCP 字节转发器，支持 Android 10 及以上、Windows x64 和 Linux x64。新建本地 TCP 连接时，应用从地址池选择目标，双向转发原始字节。连接建立后使用同一目标至结束。
 
-Android 提供已签名的 ARM64 Release APK，Windows 提供 x64 NSIS 安装包，Linux 提供 x64 DEB 和 AppImage。安装包可从 [GitHub Releases](https://github.com/FredBill1/tcp-relay/releases) 下载。
+Android 提供已签名的 ARM64 Release APK，Windows 提供 x64 NSIS 安装包，Linux 提供 x64 DEB 和 AppImage。Windows 和 Linux 也提供独立的 x64 CLI 压缩包。所有产物可从 [GitHub Releases](https://github.com/FredBill1/tcp-relay/releases) 下载。
 
 ## 配置与使用
 
@@ -26,6 +26,60 @@ Android 提供已签名的 ARM64 Release APK，Windows 提供 x64 NSIS 安装包
 - Windows 和 Linux 关闭窗口后收起至托盘。托盘菜单提供显示窗口、开始或停止监听与退出。开启「登录时自动启动」后，应用在用户登录时进入托盘，并按上次主动开始或停止的状态恢复监听。
 - Linux 的托盘菜单使用 AppIndicator。使用 AppImage 自启时，将 AppImage 保存在固定位置。
 
+## 命令行
+
+解压对应平台的 CLI 压缩包即可从终端启动。用实际目标替换示例地址，每个 IPv4、IPv6 或 CIDR 使用一次 `--address`。启动成功后会打印监听地址，按 `Ctrl+C` 停止。
+
+Linux 使用 Bash。
+
+```bash
+tar -xzf tcp-relay-cli-linux-x64.tar.gz
+./tcp-relay-cli --address 192.0.2.34 --address 2001:db8:1234::/64 \
+  --listen-port 18443 --target-port 443
+```
+
+Windows 使用 PowerShell。
+
+```powershell
+Expand-Archive .\tcp-relay-cli-windows-x64.zip -DestinationPath .\tcp-relay-cli
+.\tcp-relay-cli\tcp-relay-cli.exe --address 192.0.2.34 --address 2001:db8:1234::/64 --listen-port 18443 --target-port 443
+```
+
+默认监听 `127.0.0.1:18443`，目标端口为 `443`。用 `--listen-ip`、`--listen-port` 和 `--target-port` 覆盖。用 `--retries` 和 `--timeout-seconds` 修改重试次数和单次建连超时，默认分别是两次和三秒。用 `--per-address` 和 `--race` 启用按地址等概率和并行竞速。运行 `--help` 查看完整参数，运行 `--version` 查看版本。
+
+### systemd
+
+将解压出的 Linux 可执行文件安装到 `/usr/local/bin`。
+
+```bash
+sudo install -m 755 tcp-relay-cli /usr/local/bin/tcp-relay-cli
+```
+
+将下面的配置保存为 `/etc/systemd/system/tcp-relay-cli.service`，并按需要修改 `ExecStart` 参数。
+
+```ini
+[Unit]
+Description=TCP Relay CLI
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+ExecStart=/usr/local/bin/tcp-relay-cli --address 192.0.2.34 --address 2001:db8:1234::/64
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tcp-relay-cli
+```
+
+用 `sudo journalctl -u tcp-relay-cli -f` 查看日志，用 `sudo systemctl stop tcp-relay-cli` 停止服务。
+
 ## 构建
 
 安装 Node.js 24 和 Rustup。Rust 版本由 `rust-toolchain.toml` 固定。
@@ -35,6 +89,8 @@ npm ci
 cargo test --locked -p relay-core
 npm run build
 ```
+
+在 Windows 或 Linux 上，运行 `cargo build --locked --release -p tcp-relay-cli` 构建本机的 CLI。
 
 ### 桌面
 
@@ -62,7 +118,7 @@ npm run tauri -- android build --target aarch64 --apk --split-per-abi
 
 ## 发布
 
-从包含发布工作流的提交打标签并发布 GitHub Release。正式版和预发行版都会触发构建。工作流在默认分支运行以复用构建缓存，签出发布标签对应的提交。全部构建和验证成功后，四个安装包会上传到该 Release。仓库需要允许在发布后添加附件。
+从包含发布工作流的提交打标签并发布 GitHub Release。正式版和预发行版都会触发构建。工作流在默认分支运行以复用构建缓存，签出发布标签对应的提交。全部构建和验证成功后，四个安装包和两个 CLI 压缩包会上传到该 Release。仓库需要允许在发布后添加附件。
 
 首次正式发布前，在 [仓库的 Actions Secrets](https://github.com/FredBill1/tcp-relay/settings/secrets/actions) 配置以下签名信息。后续发布沿用同一签名密钥，Android 用户才能原位升级。
 
@@ -73,7 +129,7 @@ npm run tauri -- android build --target aarch64 --apk --split-per-abi
 | `ANDROID_KEY_ALIAS` | 签名密钥别名 |
 | `ANDROID_KEY_PASSWORD` | 签名密钥密码 |
 
-预演时在 Actions 手动从 `main` 运行 **Build TCP Relay release**，将 `release_id` 留空。APK 使用临时测试密钥签名，可与其他安装包一起在运行的 `tcp-relay-release-assets` 产物中下载。
+预演时在 Actions 手动从 `main` 运行 **Build TCP Relay release**，将 `release_id` 留空。APK 使用临时测试密钥签名，可与其他安装包及 CLI 压缩包一起在运行的 `tcp-relay-release-assets` 产物中下载。
 
 ## 许可证
 
