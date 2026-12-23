@@ -1,4 +1,6 @@
 import contextlib
+import os
+from pathlib import Path
 import re
 import socket
 import subprocess
@@ -10,10 +12,9 @@ import xml.etree.ElementTree as ET
 PACKAGE = "dev.tcprelay.app"
 ACTIVITY = PACKAGE + "/.MainActivity"
 LISTEN_PORT = 18443
-HOST_ALIAS = "10.0.2.2"
 LAYOUT = "/data/local/tmp/tcp-relay-test.xml"
 PAYLOAD = bytes(range(256)) * 8 + b"\x00\xff"
-DATAGRAM = PAYLOAD[:1200]
+UDP_CHECK = "/data/local/tmp/tcp-relay-udp-check"
 
 
 def adb(*args, check=True, timeout=30):
@@ -71,9 +72,8 @@ def enter_value(value, *labels, initial=""):
 def enter_settings(target_port):
     tap("transport", "TCP")
     tap("TCP + UDP")
-    enter_value("0.0.0.0", "listen-ip", "127.0.0.1", initial="127.0.0.1")
     enter_value(str(target_port), "target-port", "443", initial="443")
-    enter_value(HOST_ALIAS, "addresses", "IPv4、IPv6 或 CIDR，每行一条")
+    enter_value("127.0.0.1", "addresses", "IPv4、IPv6 或 CIDR，每行一条")
     if "mInputShown=true" in shell("dumpsys", "input_method"):
         shell("input", "keyevent", "KEYCODE_BACK")
 
@@ -103,15 +103,19 @@ def round_trip(port):
         return False
 
 
-def datagram_round_trip(port):
-    try:
-        with socket.socket(type=socket.SOCK_DGRAM) as client:
-            client.settimeout(1)
-            client.connect(("127.0.0.1", port))
-            client.send(DATAGRAM)
-            return client.recv(65536) == DATAGRAM
-    except OSError:
-        return False
+def install_datagram_check():
+    compiler = Path(os.environ["NDK_HOME"]) / "toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android29-clang"
+    source = Path(__file__).with_name("android-udp-check.c")
+    executable = Path(os.environ["RUNNER_TEMP"]) / "tcp-relay-udp-check"
+    subprocess.run([compiler, "-O2", "-Wall", "-Wextra", "-Werror", source, "-o", executable],
+                   check=True)
+    adb("push", str(executable), UDP_CHECK)
+    shell("chmod", "755", UDP_CHECK)
+
+
+def datagram_round_trip(target_port):
+    output = shell(UDP_CHECK, str(LISTEN_PORT), str(target_port), check=False, timeout=5)
+    return output == "UDP round trip succeeded"
 
 
 def echo_connections(listener):
@@ -126,15 +130,6 @@ def echo_connections(listener):
                 client.sendall(data)
 
 
-def echo_datagrams(listener):
-    while True:
-        try:
-            data, peer = listener.recvfrom(65536)
-            listener.sendto(data, peer)
-        except OSError:
-            return
-
-
 def verify(apk):
     print(adb("install", "-r", apk, timeout=90), flush=True)
     package_info = shell("dumpsys", "package", PACKAGE)
@@ -143,26 +138,21 @@ def verify(apk):
             print(line.strip(), flush=True)
     shell("pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
     shell("wm", "dismiss-keyguard", check=False)
+    install_datagram_check()
 
-    with socket.create_server(("127.0.0.1", 0)) as upstream, socket.socket(type=socket.SOCK_DGRAM) as udp:
+    with socket.create_server(("127.0.0.1", 0)) as upstream:
         target_port = upstream.getsockname()[1]
-        udp.bind(("127.0.0.1", target_port))
-        with socket.socket(type=socket.SOCK_DGRAM) as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            udp_port = reservation.getsockname()[1]
-
+        target = f"tcp:{target_port}"
+        adb("reverse", target, target)
         port = int(adb("forward", "tcp:0", f"tcp:{LISTEN_PORT}"))
         try:
-            response = adb("emu", "redir", "add", f"udp:{udp_port}:{LISTEN_PORT}")
-            assert response.startswith("OK"), response
             threading.Thread(target=echo_connections, args=(upstream,), daemon=True).start()
-            threading.Thread(target=echo_datagrams, args=(udp,), daemon=True).start()
             shell("am", "start", "-W", "-n", ACTIVITY, timeout=60)
             enter_settings(target_port)
             tap("开始监听")
             wait_for(foreground, "Android foreground service did not start")
             wait_for(lambda: round_trip(port), "Initial Android byte forwarding failed")
-            wait_for(lambda: datagram_round_trip(udp_port), "Initial Android datagram forwarding failed")
+            wait_for(lambda: datagram_round_trip(target_port), "Initial Android datagram forwarding failed")
             service_pid = shell("pidof", PACKAGE + ":relay")
             ui_pid = shell("pidof", PACKAGE)
             assert service_pid.isdigit() and ui_pid.isdigit() and service_pid != ui_pid
@@ -171,18 +161,19 @@ def verify(apk):
             wait_for(close_background_ui, "UI process stayed alive")
             assert shell("pidof", PACKAGE + ":relay") == service_pid
             assert foreground() and round_trip(port)
-            assert datagram_round_trip(udp_port)
+            assert datagram_round_trip(target_port)
             print("Foreground service and TCP and UDP forwarding survived closing the UI process", flush=True)
 
             shell("am", "start", "-W", "-n", ACTIVITY, timeout=60)
             tap("停止监听")
             wait_for(lambda: not foreground(), "Android foreground service did not stop")
             wait_for(lambda: not round_trip(port), "Android listener port remained active")
-            assert not datagram_round_trip(udp_port)
+            assert not datagram_round_trip(target_port)
             print("Reopened UI attached to the existing service and stopped it", flush=True)
         finally:
             adb("forward", "--remove", f"tcp:{port}", check=False)
-            adb("emu", "redir", "del", f"udp:{udp_port}", check=False)
+            adb("reverse", "--remove", target, check=False)
+            shell("rm", "-f", UDP_CHECK, check=False)
 
 
 if __name__ == "__main__":
@@ -191,7 +182,7 @@ if __name__ == "__main__":
     except Exception:
         layout = adb("exec-out", "cat", LAYOUT, check=False)
         if layout:
-            print(layout[-5000:], file=sys.stderr)
+            print(layout[:10000], file=sys.stderr)
         print(adb("logcat", "-d", "-b", "crash", "-t", "150", check=False), file=sys.stderr)
         logs = adb("logcat", "-d", "-t", "650", check=False)
         print("\n".join(line for line in logs.splitlines()
