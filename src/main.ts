@@ -1,7 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import "./style.css";
 
+type Transport = "tcp" | "udp" | "both";
+
 type Settings = {
+  transport: Transport;
   listenIp: string;
   listenPort: number;
   targetPort: number;
@@ -34,6 +37,7 @@ function element<T extends HTMLElement>(id: string): T {
 
 const form = element<HTMLFormElement>("relay");
 const fields = element<HTMLFieldSetElement>("settings");
+const transport = element<HTMLSelectElement>("transport");
 const listenIp = element<HTMLInputElement>("listen-ip");
 const listenPort = element<HTMLInputElement>("listen-port");
 const targetPort = element<HTMLInputElement>("target-port");
@@ -60,6 +64,7 @@ let pendingPhase: "starting" | "stopping" | null = null;
 let pendingUntil = 0;
 
 function applySettings(settings: Settings) {
+  transport.value = settings.transport;
   listenIp.value = settings.listenIp;
   listenPort.value = String(settings.listenPort);
   targetPort.value = String(settings.targetPort);
@@ -72,6 +77,7 @@ function applySettings(settings: Settings) {
 
 function readSettings(): Settings {
   return {
+    transport: transport.value as Transport,
     listenIp: listenIp.value.trim(),
     listenPort: listenPort.valueAsNumber,
     targetPort: targetPort.valueAsNumber,
@@ -102,8 +108,9 @@ function render() {
   action.textContent = stopped ? "开始监听" : "停止监听";
   action.disabled = !ready || busy || !(stopped || running);
   fields.disabled = !ready || busy || !stopped;
+  race.disabled = transport.value === "udp";
   counts.hidden = !running;
-  counts.textContent = running ? status.active + " 条活动连接 · " + status.failures + " 次未连通" : "";
+  counts.textContent = running ? status.active + " 个活动会话 · " + status.failures + " 次转发失败" : "";
   const error = operationError ?? status.error;
   errorLabel.textContent = error ?? "";
   errorLabel.hidden = !error;
@@ -153,6 +160,8 @@ form.addEventListener("submit", async (event) => {
     render();
   }
 });
+
+transport.addEventListener("change", render);
 
 autostart.addEventListener("change", async () => {
   autostart.disabled = true;

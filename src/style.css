@@ -70,7 +70,7 @@ form { display: grid; gap: 14px; }
   line-height: 1.55;
 }
 
-button, input, textarea { font: inherit; }
+button, input, select, textarea { font: inherit; }
 button {
   min-height: 44px;
   padding: 8px 18px;
@@ -97,7 +97,7 @@ fieldset, .startup {
 
 label { display: block; font-size: 14px; font-weight: 620; }
 
-input:not([type="checkbox"]), textarea {
+input:not([type="checkbox"]), select, textarea {
   width: 100%;
   min-height: 44px;
   border-radius: 8px;
@@ -110,6 +110,14 @@ input:not([type="checkbox"]), textarea {
   font-size: 16px;
 }
 textarea { display: block; resize: vertical; }
+
+.transport {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 15px;
+}
+.transport select { width: auto; margin: 0; }
 
 .endpoint, .timing { display: grid; gap: 12px; }
 .endpoint { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); margin-bottom: 15px; }

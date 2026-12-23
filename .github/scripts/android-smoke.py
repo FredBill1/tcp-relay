@@ -10,8 +10,10 @@ import xml.etree.ElementTree as ET
 PACKAGE = "dev.tcprelay.app"
 ACTIVITY = PACKAGE + "/.MainActivity"
 LISTEN_PORT = 18443
+HOST_ALIAS = "10.0.2.2"
 LAYOUT = "/data/local/tmp/tcp-relay-test.xml"
 PAYLOAD = bytes(range(256)) * 8 + b"\x00\xff"
+DATAGRAM = PAYLOAD[:1200]
 
 
 def adb(*args, check=True, timeout=30):
@@ -59,12 +61,19 @@ def tap(*labels, editable=False):
     shell("input", "tap", str(x), str(y))
 
 
+def enter_value(value, *labels, initial=""):
+    tap(*labels, editable=True)
+    if initial:
+        shell("input", "keyevent", "KEYCODE_MOVE_END", *(["KEYCODE_DEL"] * len(initial)))
+    shell("input", "text", value)
+
+
 def enter_settings(target_port):
-    tap("target-port", "目标端口", "443", editable=True)
-    shell("input", "keyevent", "KEYCODE_MOVE_END", "KEYCODE_DEL", "KEYCODE_DEL", "KEYCODE_DEL")
-    shell("input", "text", str(target_port))
-    tap("addresses", "目标地址池", "IPv4、IPv6 或 CIDR，每行一条", editable=True)
-    shell("input", "text", "127.0.0.1")
+    tap("transport", "TCP")
+    tap("TCP + UDP")
+    enter_value("0.0.0.0", "listen-ip", "127.0.0.1", initial="127.0.0.1")
+    enter_value(str(target_port), "target-port", "443", initial="443")
+    enter_value(HOST_ALIAS, "addresses", "IPv4、IPv6 或 CIDR，每行一条")
     if "mInputShown=true" in shell("dumpsys", "input_method"):
         shell("input", "keyevent", "KEYCODE_BACK")
 
@@ -94,6 +103,17 @@ def round_trip(port):
         return False
 
 
+def datagram_round_trip(port):
+    try:
+        with socket.socket(type=socket.SOCK_DGRAM) as client:
+            client.settimeout(1)
+            client.connect(("127.0.0.1", port))
+            client.send(DATAGRAM)
+            return client.recv(65536) == DATAGRAM
+    except OSError:
+        return False
+
+
 def echo_connections(listener):
     while True:
         try:
@@ -106,24 +126,43 @@ def echo_connections(listener):
                 client.sendall(data)
 
 
+def echo_datagrams(listener):
+    while True:
+        try:
+            data, peer = listener.recvfrom(65536)
+            listener.sendto(data, peer)
+        except OSError:
+            return
+
+
 def verify(apk):
     print(adb("install", "-r", apk, timeout=90), flush=True)
+    package_info = shell("dumpsys", "package", PACKAGE)
+    for line in package_info.splitlines():
+        if line.strip().startswith(("versionCode=", "versionName=")):
+            print(line.strip(), flush=True)
     shell("pm", "grant", PACKAGE, "android.permission.POST_NOTIFICATIONS")
     shell("wm", "dismiss-keyguard", check=False)
 
-    with socket.socket() as upstream:
-        upstream.bind(("127.0.0.1", 0))
-        upstream.listen()
-        target = f"tcp:{upstream.getsockname()[1]}"
-        adb("reverse", target, target)
+    with socket.create_server(("127.0.0.1", 0)) as upstream, socket.socket(type=socket.SOCK_DGRAM) as udp:
+        target_port = upstream.getsockname()[1]
+        udp.bind(("127.0.0.1", target_port))
+        with socket.socket(type=socket.SOCK_DGRAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            udp_port = reservation.getsockname()[1]
+
         port = int(adb("forward", "tcp:0", f"tcp:{LISTEN_PORT}"))
-        threading.Thread(target=echo_connections, args=(upstream,), daemon=True).start()
         try:
+            response = adb("emu", "redir", "add", f"udp:{udp_port}:{LISTEN_PORT}")
+            assert response.startswith("OK"), response
+            threading.Thread(target=echo_connections, args=(upstream,), daemon=True).start()
+            threading.Thread(target=echo_datagrams, args=(udp,), daemon=True).start()
             shell("am", "start", "-W", "-n", ACTIVITY, timeout=60)
-            enter_settings(upstream.getsockname()[1])
+            enter_settings(target_port)
             tap("开始监听")
             wait_for(foreground, "Android foreground service did not start")
             wait_for(lambda: round_trip(port), "Initial Android byte forwarding failed")
+            wait_for(lambda: datagram_round_trip(udp_port), "Initial Android datagram forwarding failed")
             service_pid = shell("pidof", PACKAGE + ":relay")
             ui_pid = shell("pidof", PACKAGE)
             assert service_pid.isdigit() and ui_pid.isdigit() and service_pid != ui_pid
@@ -132,16 +171,18 @@ def verify(apk):
             wait_for(close_background_ui, "UI process stayed alive")
             assert shell("pidof", PACKAGE + ":relay") == service_pid
             assert foreground() and round_trip(port)
-            print("Foreground service and byte forwarding survived closing the UI process", flush=True)
+            assert datagram_round_trip(udp_port)
+            print("Foreground service and TCP and UDP forwarding survived closing the UI process", flush=True)
 
             shell("am", "start", "-W", "-n", ACTIVITY, timeout=60)
             tap("停止监听")
             wait_for(lambda: not foreground(), "Android foreground service did not stop")
             wait_for(lambda: not round_trip(port), "Android listener port remained active")
+            assert not datagram_round_trip(udp_port)
             print("Reopened UI attached to the existing service and stopped it", flush=True)
         finally:
             adb("forward", "--remove", f"tcp:{port}", check=False)
-            adb("reverse", "--remove", target, check=False)
+            adb("emu", "redir", "del", f"udp:{udp_port}", check=False)
 
 
 if __name__ == "__main__":

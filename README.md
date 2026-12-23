@@ -1,16 +1,16 @@
 # TCP 转发
 
-基于 Tauri 2 的 TCP 字节转发器，支持 Android 10 及以上、Windows x64 和 Linux x64。新建本地 TCP 连接时，应用从地址池选择目标，双向转发原始字节。连接建立后使用同一目标至结束。
+基于 Tauri 2 的 TCP 和 UDP 转发器，支持 Android 10 及以上、Windows x64 和 Linux x64。应用从地址池选择目标，双向透传 TCP 字节流和 UDP 数据报。HTTP/2 使用 TCP，HTTP/3 使用 UDP 上的 QUIC。
 
 Android 提供已签名的 ARM64 Release APK，Windows 提供 x64 NSIS 安装包，Linux 提供 x64 DEB 和 AppImage。Windows 和 Linux 也提供独立的 x64 CLI 压缩包。所有产物可从 [GitHub Releases](https://github.com/FredBill1/tcp-relay/releases) 下载。
 
 ## 配置与使用
 
-1. 设置监听 IP、监听端口和目标端口。默认监听 `127.0.0.1:18443`，目标端口为 `443`。本机客户端可连接回环地址。绑定通配地址会接受相应网络接口上的连接。
+1. 选择 TCP、UDP 或 TCP + UDP，再设置监听 IP、监听端口和目标端口。默认使用 TCP 监听 `127.0.0.1:18443`，目标端口为 `443`。同时启用两种协议时，共用监听 IP、端口和目标地址池。绑定通配地址会接受相应网络接口上的流量。
 2. 在地址池中每行填写一个 IPv4 或 IPv6 地址或 CIDR。支持任意有效前缀长度。例如 `192.0.2.34`、`198.51.100.0/28`、`2001:db8:1234::/64`。使用实际可到达的地址替换示例。
-3. 点击「开始监听」以保存配置并开始转发。停止会关闭活动连接，之后可以编辑配置。
+3. 点击「开始监听」以保存配置并开始转发。停止会关闭活动会话，之后可以编辑配置。
 
-客户端使用原来的上层协议设置，包括所需的 TLS 服务器名和证书验证。所有目标应在同一目标端口提供对应服务。如果本机有覆盖全部应用的 VPN，且需要让本应用使用设备的底层网络，可将本应用加入该 VPN 的应用排除列表。
+客户端使用原来的上层协议设置，包括所需的 TLS 服务器名和证书验证。目标地址上的服务需要按所选协议监听目标端口。HTTP/3 客户端需要将 QUIC 流量发往本地 UDP 监听端口。如果本机有覆盖全部应用的 VPN，且需要让本应用使用设备的底层网络，可将本应用加入该 VPN 的应用排除列表。
 
 ### 地址选择
 
@@ -18,7 +18,9 @@ Android 提供已签名的 ARM64 Release APK，Windows 提供 x64 NSIS 安装包
 
 ### 重试与竞速
 
-默认首次拨号之后最多重试两次，每次 TCP 建连超时为三秒。两个参数均可配置。启用并行竞速后，应用同时拨最多两个不同地址，保留最先完成 TCP 建连的一条。所有拨号共用 `1 + 重试次数` 的总额度，字节只会发送给连通后选定的目标。
+默认首次尝试之后最多重试两次，每次超时三秒。两个参数均可配置。启用 TCP 并行竞速后，应用同时尝试最多两个不同地址，保留最先完成 TCP 建连的一条。所有尝试共用 `1 + 重试次数` 的总额度，字节只会发送给连通后选定的目标。
+
+UDP 会话按客户端 IP 和源端口识别。在双向空闲 120 秒前，会话复用同一目标和上游套接字。UDP 在本地套接字建立或首个数据报发送失败时依次尝试其他目标。QUIC 客户端和目标服务负责握手与重传。
 
 ## 后台运行
 
@@ -45,7 +47,7 @@ Expand-Archive .\tcp-relay-cli-windows-x64.zip -DestinationPath .\tcp-relay-cli
 .\tcp-relay-cli\tcp-relay-cli.exe --address 192.0.2.34 --address 2001:db8:1234::/64 --listen-port 18443 --target-port 443
 ```
 
-默认监听 `127.0.0.1:18443`，目标端口为 `443`。用 `--listen-ip`、`--listen-port` 和 `--target-port` 覆盖。用 `--retries` 和 `--timeout-seconds` 修改重试次数和单次建连超时，默认分别是两次和三秒。用 `--per-address` 和 `--race` 启用按地址等概率和并行竞速。运行 `--help` 查看完整参数，运行 `--version` 查看版本。
+用 `--transport udp` 启用 UDP，或用 `--transport both` 同时监听 TCP 和 UDP。默认使用 TCP 监听 `127.0.0.1:18443`，目标端口为 `443`。用 `--listen-ip`、`--listen-port` 和 `--target-port` 覆盖。用 `--retries` 和 `--timeout-seconds` 修改重试次数和单次尝试超时，默认分别是两次和三秒。用 `--per-address` 和 `--race` 启用按地址等概率和 TCP 并行竞速。运行 `--help` 查看完整参数，运行 `--version` 查看版本。
 
 ### systemd
 
@@ -65,7 +67,7 @@ After=network.target
 [Service]
 Type=simple
 DynamicUser=yes
-ExecStart=/usr/local/bin/tcp-relay-cli --address 192.0.2.34 --address 2001:db8:1234::/64
+ExecStart=/usr/local/bin/tcp-relay-cli --transport both --address 192.0.2.34 --address 2001:db8:1234::/64
 Restart=on-failure
 RestartSec=2s
 
@@ -115,6 +117,8 @@ npm run tauri -- android build --target aarch64 --apk --split-per-abi
 ```
 
 本地构建的未签名 Release APK 位于 `src-tauri/gen/android/app/build/outputs/apk/arm64/release/`。安装前需要进行 APK 签名。
+
+后续版本需递增 Tauri 配置中的 Android `versionCode`。从早期显示为 `2.0.0` 的 Android 安装升级到 `0.0.3` 时，系统会使用提高后的版本码。
 
 ## 发布
 

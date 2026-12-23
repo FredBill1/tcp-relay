@@ -1,12 +1,15 @@
 use clap::Parser;
-use relay_core::{Config, Phase, Relay, Settings};
+use relay_core::{Config, Phase, Relay, Settings, Transport};
 use std::future::Future;
 use std::io;
 use std::process::ExitCode;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(version, about = "Forward TCP byte streams through an address pool")]
+#[command(
+    version,
+    about = "Forward TCP streams and UDP datagrams through an address pool"
+)]
 struct Args {
     /// Target IPv4 address, IPv6 address, or CIDR. Repeat to add entries.
     #[arg(long, required = true, value_name = "IP_OR_CIDR")]
@@ -16,11 +19,15 @@ struct Args {
     #[arg(long, default_value_t = Settings::default().listen_ip)]
     listen_ip: String,
 
-    /// Local TCP port to bind.
+    /// Transport mode: tcp, udp, or both.
+    #[arg(long, default_value_t = Transport::default())]
+    transport: Transport,
+
+    /// Local port to bind for the selected transports.
     #[arg(long, default_value_t = Settings::default().listen_port)]
     listen_port: u16,
 
-    /// TCP port to connect to on the selected target.
+    /// Port to connect to on the selected target.
     #[arg(long, default_value_t = Settings::default().target_port)]
     target_port: u16,
 
@@ -36,7 +43,7 @@ struct Args {
     #[arg(long)]
     per_address: bool,
 
-    /// Try up to two targets in parallel and use the first TCP connection.
+    /// Try up to two TCP connections in parallel and use the first to connect.
     #[arg(long)]
     race: bool,
 }
@@ -44,6 +51,7 @@ struct Args {
 fn main() -> ExitCode {
     let args = Args::parse();
     let settings = Settings {
+        transport: args.transport,
         listen_ip: args.listen_ip,
         listen_port: args.listen_port,
         target_port: args.target_port,

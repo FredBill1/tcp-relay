@@ -19,6 +19,13 @@
         <p id="error" class="error" role="alert" hidden></p>
 
         <fieldset id="settings" disabled>
+          <label class="transport">传输协议
+            <select id="transport">
+              <option value="tcp">TCP</option>
+              <option value="udp">UDP</option>
+              <option value="both">TCP + UDP</option>
+            </select>
+          </label>
           <div class="endpoint">
             <label>监听 IP
               <input id="listen-ip" type="text" value="127.0.0.1" spellcheck="false"
@@ -50,9 +57,9 @@
           </div>
           <label class="toggle">
             <input id="race" type="checkbox" role="switch" aria-describedby="race-help" />
-            <span>并行竞速</span>
+            <span>TCP 并行竞速</span>
           </label>
-          <p id="race-help" class="hint">同时最多拨两个地址，选用先连通的一条，所有拨号共用重试额度。</p>
+          <p id="race-help" class="hint">同时尝试最多两个 TCP 连接，选用先连通的一条，所有尝试共用重试额度。</p>
         </fieldset>
 
         <section id="startup" class="startup" aria-label="登录自启" hidden>

@@ -244,6 +244,20 @@ mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 
+    #[test]
+    fn saved_settings_without_transport_use_tcp() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(
+            directory.path().join("settings.json"),
+            r#"{"settings":{"targetPort":8443,"addresses":"127.0.0.1"},"resume":true}"#,
+        )
+        .unwrap();
+        let saved = Desktop::new(directory.path().to_owned()).read().unwrap();
+        assert_eq!(saved.settings.transport, relay_core::Transport::Tcp);
+        assert_eq!(saved.settings.target_port, 8443);
+        assert!(saved.resume);
+    }
+
     #[tokio::test]
     async fn login_restores_explicit_start_but_respects_explicit_stop() {
         let directory = tempfile::tempdir().unwrap();

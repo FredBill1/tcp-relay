@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "TCP Relay",
-  "version": "2.0.0",
+  "version": "0.0.3",
   "identifier": "dev.tcprelay.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -25,10 +25,10 @@
   },
   "bundle": {
     "active": true,
-    "shortDescription": "TCP byte stream forwarding",
-    "longDescription": "Forwards bidirectional TCP streams to addresses selected from a configured pool.",
+    "shortDescription": "TCP and UDP forwarding",
+    "longDescription": "Forwards TCP streams and UDP datagrams to addresses selected from a configured pool.",
     "category": "Utility",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"],
-    "android": { "minSdkVersion": 29 }
+    "android": { "minSdkVersion": 29, "versionCode": 2000003 }
   }
 }

@@ -1,26 +1,62 @@
 mod pool;
+mod udp;
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use pool::{AddressPool, ip_literal};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::copy_bidirectional;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 const MAX_CONNECTIONS: usize = 64;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Tcp,
+    Udp,
+    Both,
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Both => "both",
+        })
+    }
+}
+
+impl FromStr for Transport {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "tcp" => Ok(Self::Tcp),
+            "udp" => Ok(Self::Udp),
+            "both" => Ok(Self::Both),
+            _ => Err("choose tcp, udp, or both"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    pub transport: Transport,
     pub listen_ip: String,
     pub listen_port: u16,
     pub target_port: u16,
@@ -34,6 +70,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            transport: Transport::default(),
             listen_ip: "127.0.0.1".into(),
             listen_port: 18443,
             target_port: 443,
@@ -47,6 +84,7 @@ impl Default for Settings {
 }
 
 pub struct Config {
+    transport: Transport,
     listen: SocketAddr,
     target_port: u16,
     pool: AddressPool,
@@ -70,6 +108,7 @@ impl Settings {
             return Err("单次建连超时必须在 1 至 2147483 秒之间".into());
         }
         Ok(Config {
+            transport: self.transport,
             listen: SocketAddr::new(listen, self.listen_port),
             target_port: self.target_port,
             pool: AddressPool::parse(&self.addresses, self.per_address)?,
@@ -118,6 +157,12 @@ struct Metrics {
     error: Mutex<Option<String>>,
 }
 
+impl Metrics {
+    fn record_failure(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub struct Relay {
     state: AsyncMutex<State>,
@@ -149,18 +194,17 @@ impl Relay {
         if state.running.is_some() {
             return Err("监听已在运行".into());
         }
-        let listener = match TcpListener::bind(config.listen).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                let message = format!("监听失败：{error}");
+        let listeners = match Listeners::bind(&config).await {
+            Ok(listeners) => listeners,
+            Err(message) => {
                 state.error = Some(message.clone());
                 return Err(message);
             }
         };
-        let address = listener.local_addr().map_err(|error| error.to_string())?;
+        let address = listeners.address;
         let cancel = CancellationToken::new();
         let metrics = Arc::new(Metrics::default());
-        let task = tokio::spawn(serve(listener, config, cancel.clone(), metrics.clone()));
+        let task = tokio::spawn(listeners.serve(config, cancel.clone(), metrics.clone()));
         state.error = None;
         state.running = Some(Running {
             address,
@@ -207,50 +251,111 @@ impl State {
     }
 }
 
-async fn serve(
+struct Listeners {
+    address: SocketAddr,
+    tcp: Option<TcpListener>,
+    udp: Option<UdpSocket>,
+}
+
+impl Listeners {
+    async fn bind(config: &Config) -> Result<Self, String> {
+        let mut listeners = Self {
+            address: config.listen,
+            tcp: None,
+            udp: None,
+        };
+        if config.transport != Transport::Udp {
+            let tcp = TcpListener::bind(listeners.address)
+                .await
+                .map_err(|error| format!("TCP 监听失败：{error}"))?;
+            listeners.address = tcp.local_addr().map_err(|error| error.to_string())?;
+            listeners.tcp = Some(tcp);
+        }
+        if config.transport != Transport::Tcp {
+            let udp = UdpSocket::bind(listeners.address)
+                .await
+                .map_err(|error| format!("UDP 监听失败：{error}"))?;
+            listeners.address = udp.local_addr().map_err(|error| error.to_string())?;
+            listeners.udp = Some(udp);
+        }
+        Ok(listeners)
+    }
+
+    async fn serve(self, mut config: Config, cancel: CancellationToken, metrics: Arc<Metrics>) {
+        config.listen = self.address;
+        let config = Arc::new(config);
+        let mut workers = JoinSet::new();
+        if let Some(listener) = self.tcp {
+            workers.spawn(serve_tcp(
+                listener,
+                config.clone(),
+                cancel.clone(),
+                metrics.clone(),
+            ));
+        }
+        if let Some(socket) = self.udp {
+            workers.spawn(udp::serve(socket, config, cancel.clone(), metrics.clone()));
+        }
+        let failure = match workers.join_next().await {
+            Some(Ok(Err(error))) => Some(error),
+            Some(Err(error)) => Some(error.to_string()),
+            _ => None,
+        };
+        if let Some(error) = failure {
+            *metrics.error.lock().unwrap() = Some(format!("监听已中止：{error}"));
+        }
+        cancel.cancel();
+        while workers.join_next().await.is_some() {}
+    }
+}
+
+async fn serve_tcp(
     listener: TcpListener,
-    config: Config,
+    config: Arc<Config>,
     cancel: CancellationToken,
     metrics: Arc<Metrics>,
-) {
-    let config = Arc::new(config);
+) -> Result<(), String> {
     let mut sessions = JoinSet::new();
-    loop {
+    let result = loop {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => break Ok(()),
             _ = sessions.join_next(), if !sessions.is_empty() => {}
             connection = listener.accept() => match connection {
                 Ok((client, _)) if sessions.len() < MAX_CONNECTIONS => {
-                    metrics.active.fetch_add(1, Ordering::Relaxed);
-                    sessions.spawn(forward(client, config.clone(), Connection(metrics.clone())));
+                    sessions.spawn(forward(client, config.clone(), Session::new(&metrics)));
                 }
-                Ok(_) => { metrics.failures.fetch_add(1, Ordering::Relaxed); }
+                Ok(_) => metrics.record_failure(),
                 Err(error) if matches!(error.kind(),
                     io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
                 ) => {}
-                Err(error) => {
-                    *metrics.error.lock().unwrap() = Some(format!("监听已中止：{error}"));
-                    break;
-                }
+                Err(error) => break Err(format!("TCP：{error}")),
             }
         }
-    }
+    };
     drop(listener);
     sessions.shutdown().await;
+    result
 }
 
-struct Connection(Arc<Metrics>);
+struct Session(Arc<Metrics>);
 
-impl Drop for Connection {
+impl Session {
+    fn new(metrics: &Arc<Metrics>) -> Self {
+        metrics.active.fetch_add(1, Ordering::Relaxed);
+        Self(metrics.clone())
+    }
+}
+
+impl Drop for Session {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
-async fn forward(mut client: TcpStream, config: Arc<Config>, connection: Connection) {
+fn destination_pool(config: &Config, local: Option<SocketAddr>) -> AddressPool {
     let mut pool = config.pool.clone();
-    if let Ok(local) = client.local_addr()
+    if let Some(local) = local
         && local.port() == config.target_port
     {
         pool.exclude(local.ip());
@@ -265,9 +370,15 @@ async fn forward(mut client: TcpStream, config: Arc<Config>, connection: Connect
             pool.exclude(config.listen.ip());
         }
     }
+    pool
+}
+
+async fn forward(mut client: TcpStream, config: Arc<Config>, session: Session) {
+    let mut pool = destination_pool(&config, client.local_addr().ok());
     let mut rng = OsRng;
     let upstream = dial(
         &config,
+        config.parallelism,
         |previous| pool.pick(&mut rng, previous),
         TcpStream::connect,
     )
@@ -277,12 +388,13 @@ async fn forward(mut client: TcpStream, config: Arc<Config>, connection: Connect
         let _ = upstream.set_nodelay(true);
         let _ = copy_bidirectional(&mut client, &mut upstream).await;
     } else {
-        connection.0.failures.fetch_add(1, Ordering::Relaxed);
+        session.0.record_failure();
     }
 }
 
 async fn dial<T, F: Future<Output = io::Result<T>>>(
     config: &Config,
+    parallelism: usize,
     mut next_address: impl FnMut(Option<IpAddr>) -> Option<IpAddr>,
     connect: impl Fn(SocketAddr) -> F,
 ) -> Option<T> {
@@ -290,7 +402,7 @@ async fn dial<T, F: Future<Output = io::Result<T>>>(
     let mut attempts = config.attempts;
     let mut previous = None;
     loop {
-        while attempts > 0 && pending.len() < config.parallelism {
+        while attempts > 0 && pending.len() < parallelism {
             let Some(address) = next_address(previous) else {
                 attempts = 0;
                 break;

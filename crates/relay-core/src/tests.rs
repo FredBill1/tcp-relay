@@ -75,6 +75,7 @@ async fn each_serial_attempt_has_an_independent_deadline_and_one_shared_budget()
     let start = Instant::now();
     let result = dial(
         &config,
+        config.parallelism,
         |_| addresses.next(),
         |_| {
             attempts.fetch_add(1, Ordering::Relaxed);
@@ -104,6 +105,7 @@ async fn race_prefers_first_success_and_cancels_the_losing_attempt() {
     let cancelled = Arc::new(AtomicBool::new(false));
     let winner = dial(
         &config,
+        config.parallelism,
         |_| candidates.next(),
         |endpoint| {
             let cancelled = cancelled.clone();
@@ -198,4 +200,72 @@ async fn filters_the_bound_listener_as_a_destination() {
     );
     assert_eq!(relay.status().await.failures, 1);
     relay.stop().await;
+}
+
+#[tokio::test]
+async fn udp_preserves_datagrams_and_pins_an_upstream_per_client() {
+    timeout(Duration::from_secs(8), async {
+        let server4 = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = server4.local_addr().unwrap().port();
+        let server6 = UdpSocket::bind(("::1", port)).await.unwrap();
+        let relay = Relay::default();
+        let mut config = config("127.0.0.1", port);
+        config.transport = Transport::Udp;
+        config.pool = AddressPool::parse("127.0.0.1\n::1", false).unwrap();
+        config.parallelism = 2;
+        let address = relay.start(config).await.unwrap();
+        let client = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+        client.connect(address).await.unwrap();
+        client.send(b"hello").await.unwrap();
+
+        let mut first4 = [0; 32];
+        let mut first6 = [0; 32];
+        let (upstream, upstream_peer) = tokio::select! {
+            received = server4.recv_from(&mut first4) => {
+                let (size, peer) = received.unwrap();
+                assert_eq!(&first4[..size], b"hello");
+                (&server4, peer)
+            }
+            received = server6.recv_from(&mut first6) => {
+                let (size, peer) = received.unwrap();
+                assert_eq!(&first6[..size], b"hello");
+                (&server6, peer)
+            }
+        };
+        let large = (0..256_u16)
+            .map(|byte| byte as u8)
+            .cycle()
+            .take(60_000)
+            .collect::<Vec<_>>();
+        let mut buffer = vec![0; 65_536];
+        for packet in [&[][..], b"second", large.as_slice(), b"final"] {
+            client.send(packet).await.unwrap();
+            let (size, peer) = upstream.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(peer, upstream_peer);
+            assert_eq!(&buffer[..size], packet);
+            upstream.send_to(packet, peer).await.unwrap();
+            let size = client.recv(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..size], packet);
+        }
+        assert_eq!(relay.status().await.active, 1);
+        relay.stop().await;
+        assert!(UdpSocket::bind(address).await.is_ok());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn binding_both_releases_tcp_if_udp_is_already_in_use() {
+    let occupied = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let listen = occupied.local_addr().unwrap();
+    let relay = Relay::default();
+    let mut config = config("127.0.0.1", 443);
+    config.transport = Transport::Both;
+    config.listen = listen;
+    let error = relay.start(config).await.unwrap_err();
+
+    assert!(error.starts_with("UDP"));
+    assert_eq!(relay.status().await.phase, Phase::Stopped);
+    assert!(TcpListener::bind(listen).await.is_ok());
 }
